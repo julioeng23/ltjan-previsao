@@ -3,7 +3,7 @@
 Previsão do tempo da LT JAN (Janaúba 6 – Presidente Juscelino).
 
 Gera previsao_tempo.js (lido pelo Diagrama de Avanço LT JAN.html) com:
-  - chuva em grade 0,25° a cada 3 h por 7 dias e rajada máxima diária (modelo ECMWF IFS, Open Data);
+  - chuva, nebulosidade (cobertura de nuvens), rajada e índice de raios em grade 0,25° a cada 3 h por 7 dias (modelo ECMWF IFS, Open Data);
   - previsão do INMET por município (dias 1–5) e avisos meteorológicos ativos.
 
 Fonte do modelo: "Adapted from 'ECMWF IFS 15-day Forecast Data' by ECMWF,
@@ -183,7 +183,7 @@ def modelo(forcar, anterior):
     run_txt = f'{run:%Y-%m-%dT%H}Z'
     # a previsão sempre começa HOJE (00h local) e vai NDIAS dias à frente, mesmo que a rodada seja do dia anterior
     PASSOS, PRAIO, dia0, t0, desloc, nh = plano(run)
-    if not forcar and anterior and anterior.get('modelo') and anterior['modelo'].get('rodada') == run_txt and 'raio3' in anterior['modelo'] and (anterior['modelo'].get('dias') or [''])[0] == dia0.isoformat():
+    if not forcar and anterior and anterior.get('modelo') and anterior['modelo'].get('rodada') == run_txt and 'raio3' in anterior['modelo'] and anterior['modelo'].get('nuv3') and (anterior['modelo'].get('dias') or [''])[0] == dia0.isoformat():
         log(f'ECMWF: rodada {run_txt} já está no arquivo — mantém')
         return anterior['modelo']
     log(f'ECMWF: rodada {run_txt} em {base}')
@@ -207,6 +207,7 @@ def modelo(forcar, anterior):
         tarefas.append(('tp', p))
         if p <= PRAIO and 'cp' in idx[p]: tarefas.append(('cp', p))           # chuva convectiva (índice de raios)
         if p <= PRAIO and 'mucape' in idx[p]: tarefas.append(('mucape', p))   # energia para tempestade (CAPE)
+        if 'tcc' in idx[p]: tarefas.append(('tcc', p))                         # cobertura total de nuvens
         if p > 0:
             tarefas += [(q, p) for q in (praj or [graj[p]]) if q]
     tot = sum(idx[p][q][1] for q, p in tarefas)
@@ -263,17 +264,33 @@ def modelo(forcar, anterior):
         raio.append(r)
     raio = np.array(raio)
     n3 = nh // 3
+    # ---- nebulosidade (% de cobertura total): campo instantâneo, interpolado no tempo e média por janela de 3 h
+    pn = [p for p in PASSOS if ('tcc', p) in campos]
+    nuv_h = np.full((nh, NLA, NLO), np.nan)
+    if len(pn) > 1:
+        esc = 100.0 if max(float(np.nanmax(campos[('tcc', p)])) for p in pn) <= 1.5 else 1.0     # ECMWF entrega fração 0–1
+        for a, b in zip(pn[:-1], pn[1:]):
+            fa, fb = campos[('tcc', a)] * esc, campos[('tcc', b)] * esc
+            for s_ in range(a, b):
+                h = s_ - desloc
+                if 0 <= h < nh:
+                    f = (s_ - a) / (b - a)
+                    nuv_h[h] = fa + (fb - fa) * f
+        if pn[-1] - desloc < nh and 0 <= pn[-1] - desloc: nuv_h[pn[-1] - desloc] = campos[('tcc', pn[-1])] * esc
+    nuv_ok = len(pn) > 1
     c3 = np.array([np.nansum(hora[3 * k:3 * k + 3], axis=0) if not np.all(np.isnan(hora[3 * k:3 * k + 3])) else np.full((NLA, NLO), np.nan) for k in range(n3)])
     grade = []
     for i in range(NLA):
         for j in range(NLO):
             grade.append([None if math.isnan(x) else round(float(x), 1) for x in c3[:, i, j]])
-    graio, graj = [], []
+    graio, graj, gnuv = [], [], []
+    nu3 = np.array([np.nanmean(nuv_h[3 * k:3 * k + 3], axis=0) if not np.all(np.isnan(nuv_h[3 * k:3 * k + 3])) else np.full((NLA, NLO), np.nan) for k in range(n3)]) if nuv_ok else None
     rj3 = np.array([np.nanmax(rj_h[3 * k:3 * k + 3], axis=0) if not np.all(np.isnan(rj_h[3 * k:3 * k + 3])) else np.full((NLA, NLO), np.nan) for k in range(n3)])
     for i in range(NLA):
         for j in range(NLO):
             graio.append([None if math.isnan(x) else round(float(x), 1) for x in raio[:, i, j]])
             graj.append([None if math.isnan(x) else int(round(float(x))) for x in rj3[:, i, j]])
+            if nu3 is not None: gnuv.append([None if math.isnan(x) else int(round(float(x))) for x in nu3[:, i, j]])
     dias = [(dia0 + dt.timedelta(days=k)).isoformat() for k in range(NDIAS)]
     t3 = [(t0 + dt.timedelta(hours=3 * k)).strftime('%Y-%m-%dT%H:%M') for k in range(n3)]
     hora_ini = max(0, -desloc)                                     # 1ª hora local com dado
@@ -297,7 +314,7 @@ def modelo(forcar, anterior):
         mun.append({'g': g, 'time': dias, 'precipitation_sum': mm_d, 'wind_gusts_10m_max': rj_d, 'weather_code': cod})
     log(f'  ok: {len(grade)} pontos × {n3} intervalos de 3 h; dias {dias[0]} a {dias[-1]}; raios: {"sim" if len(pr_ok) > 1 else "sem cp/mucape"} (máx {np.nanmax(raio) if len(pr_ok) > 1 else 0:.1f})')
     return {'rodada': run_txt, 'espelho': base, 'vento': rotulo_raj, 'grade': {'la0': LA0, 'lo0': LO0, 'st': ST, 'nla': NLA, 'nlo': NLO},
-            't3': t3, 'chuva3': grade, 'raio3': graio, 'raj3': graj, 'raio_ok': len(pr_ok) > 1, 'raio_metodo': 'chuva convectiva em 3 h (cp) × CAPE (mucape), ECMWF IFS', 'dias': dias, 'hora_ini': hora_ini, 'mun': mun}
+            't3': t3, 'chuva3': grade, 'raio3': graio, 'raj3': graj, 'nuv3': gnuv if nuv_ok else [], 'raio_ok': len(pr_ok) > 1, 'raio_metodo': 'chuva convectiva em 3 h (cp) × CAPE (mucape), ECMWF IFS', 'dias': dias, 'hora_ini': hora_ini, 'mun': mun}
 
 
 # ---------------------------------------------------------------- INMET
